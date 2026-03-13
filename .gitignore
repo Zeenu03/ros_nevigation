@@ -1,0 +1,28 @@
+# Python virtual environments
+.venv/
+venv/
+
+# ROS 2 / colcon build artifacts
+build/
+install/
+log/
+
+# Python cache and tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# IDE / editor
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+
+# Local secrets / tokens
+token.txt
+
+# Generated graphviz files
+*.gv
+*.pdf
