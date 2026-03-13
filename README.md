@@ -180,7 +180,45 @@ unset SEMANTIC_VOICE
 2. Terminal 2: `semantic_mapping_node` to create room labels
 3. Terminal 3: `llm_nav_node` to issue natural-language navigation goals
 
-## 10. Troubleshooting
+## 10. Windows: Voice I/O Testing (No ROS Required)
+
+If you want to test only the voice input/output on Windows without running ROS:
+
+### Quick Setup
+
+```powershell
+cd C:\path\to\ros2_ws
+py -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-voice.txt
+```
+
+If `PyAudio` installation fails on Windows:
+
+```powershell
+python -m pip install pipwin
+pipwin install pyaudio
+```
+
+### Run Voice Test
+
+```powershell
+python tools/voice_io_test.py
+```
+
+This script:
+- Initializes text-to-speech engine
+- Lists available microphones
+- Tests speaker (speaks a prompt)
+- Records your voice (8-second timeout)
+- Converts speech to text using Google API
+- Echoes back what it heard
+
+Expected output: ✓ checks for microphone list, TTS, speech recognition, and echo confirmation.
+
+## 11. Troubleshooting
 
 ### `MISTRAL_API_KEY not set`
 
@@ -210,7 +248,7 @@ If absent, start Nav2 bringup first.
 
 Make sure SLAM toolbox is running before using `save` or `done` in mapping node.
 
-## 11. Useful Maintenance Commands
+## 12. Useful Maintenance Commands
 
 Rebuild only your packages:
 
