@@ -1,0 +1,3 @@
+# Optional voice extras (microphone capture backend)
+-r requirements.txt
+PyAudio>=0.2.13

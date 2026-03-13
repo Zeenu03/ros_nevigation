@@ -1,0 +1,6 @@
+# Core Python dependencies for ROS 2 semantic mapping + LLM navigation
+mistralai>=1.0.0,<2.0.0
+SpeechRecognition>=3.10.0,<4.0.0
+pyttsx3>=2.90,<3.0
+setuptools>=65.0.0
+pytest>=7.0.0
