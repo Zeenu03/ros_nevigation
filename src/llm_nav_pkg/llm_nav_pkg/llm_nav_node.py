@@ -6,6 +6,7 @@ from geometry_msgs.msg import PoseStamped
 from mistralai import Mistral
 import json
 import os
+import tempfile
 
 try:
     import speech_recognition as sr  # pyright: ignore[reportMissingImports]
@@ -13,6 +14,11 @@ try:
 except ImportError:
     sr = None
     pyttsx3 = None
+
+try:
+    from faster_whisper import WhisperModel  # pyright: ignore[reportMissingImports]
+except ImportError:
+    WhisperModel = None
 
 class LLMNavNode(Node):
 
@@ -60,6 +66,17 @@ class LLMNavNode(Node):
         self.recognizer = None
         self.microphone = None
         self.tts_engine = None
+        self.stt_engine = 'google'
+        self.whisper_model = None
+        self.whisper_model_name = os.environ.get(
+            'SEMANTIC_WHISPER_MODEL', 'small'
+        )
+        self.whisper_device = os.environ.get(
+            'SEMANTIC_WHISPER_DEVICE', 'cpu'
+        )
+        self.whisper_compute_type = os.environ.get(
+            'SEMANTIC_WHISPER_COMPUTE_TYPE', 'int8'
+        )
         self.setup_voice_io()
 
         self.get_logger().info('LLM Navigation Node started')
@@ -135,7 +152,11 @@ class LLMNavNode(Node):
             )
             self.tts_engine = pyttsx3.init()
             self.tts_engine.setProperty('rate', 170)
+            self.init_stt_backend()
             self.get_logger().info('Voice mode enabled')
+            self.get_logger().info(
+                f'Using STT backend: {self.stt_engine}'
+            )
             self.speak('Voice mode enabled for navigation.')
         except Exception as e:
             self.get_logger().warn(
@@ -143,6 +164,76 @@ class LLMNavNode(Node):
                 'Falling back to keyboard mode.'
             )
             self.voice_enabled = False
+
+    def init_stt_backend(self):
+        """Initialize speech-to-text backend (Whisper preferred)."""
+        requested_engine = os.environ.get(
+            'SEMANTIC_STT_ENGINE', 'whisper'
+        ).strip().lower()
+
+        if requested_engine == 'whisper':
+            if WhisperModel is None:
+                self.get_logger().warn(
+                    'Whisper requested but faster-whisper is not installed. '
+                    'Falling back to Google STT.'
+                )
+                self.stt_engine = 'google'
+                return
+
+            try:
+                self.whisper_model = WhisperModel(
+                    self.whisper_model_name,
+                    device=self.whisper_device,
+                    compute_type=self.whisper_compute_type
+                )
+                self.stt_engine = 'whisper'
+            except Exception as e:
+                self.get_logger().warn(
+                    f'Failed to load Whisper model: {e}. '
+                    'Falling back to Google STT.'
+                )
+                self.stt_engine = 'google'
+                self.whisper_model = None
+            return
+
+        if requested_engine == 'google':
+            self.stt_engine = 'google'
+            return
+
+        self.get_logger().warn(
+            f'Unknown SEMANTIC_STT_ENGINE="{requested_engine}". '
+            'Using Google STT.'
+        )
+        self.stt_engine = 'google'
+
+    def transcribe_audio(self, audio):
+        """Convert microphone audio to text using selected STT backend."""
+        if self.stt_engine == 'whisper' and self.whisper_model is not None:
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    suffix='.wav',
+                    delete=False
+                ) as tmp_file:
+                    tmp_file.write(audio.get_wav_data())
+                    tmp_path = tmp_file.name
+
+                language = os.environ.get('SEMANTIC_STT_LANGUAGE')
+                segments, _ = self.whisper_model.transcribe(
+                    tmp_path,
+                    beam_size=1,
+                    vad_filter=True,
+                    language=language if language else None
+                )
+                transcript = ' '.join(
+                    segment.text.strip() for segment in segments
+                ).strip()
+                return transcript
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+
+        return self.recognizer.recognize_google(audio)
 
     def speak(self, text):
         """Speak assistant output when voice mode is enabled."""
@@ -176,7 +267,7 @@ class LLMNavNode(Node):
                     phrase_time_limit=8
                 )
 
-            recognized_text = self.recognizer.recognize_google(audio)
+            recognized_text = self.transcribe_audio(audio)
             print(recognized_text)
             return recognized_text.strip()
         except Exception:

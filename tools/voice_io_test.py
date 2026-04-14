@@ -8,8 +8,80 @@ Usage:
 """
 
 import sys
+import os
+import tempfile
 import speech_recognition as sr
 import pyttsx3
+
+try:
+    from faster_whisper import WhisperModel
+except ImportError:
+    WhisperModel = None
+
+
+def init_stt_backend():
+    """Initialize selected STT backend, preferring Whisper."""
+    requested_engine = os.environ.get(
+        'SEMANTIC_STT_ENGINE', 'whisper'
+    ).strip().lower()
+
+    if requested_engine == 'whisper' and WhisperModel is not None:
+        model_name = os.environ.get('SEMANTIC_WHISPER_MODEL', 'small')
+        device = os.environ.get('SEMANTIC_WHISPER_DEVICE', 'cpu')
+        compute_type = os.environ.get(
+            'SEMANTIC_WHISPER_COMPUTE_TYPE', 'int8'
+        )
+        try:
+            model = WhisperModel(
+                model_name,
+                device=device,
+                compute_type=compute_type
+            )
+            print(
+                '✓ STT backend: '
+                f'Whisper ({model_name}, {device}, {compute_type})'
+            )
+            return 'whisper', model
+        except Exception as e:
+            print(
+                f'! Whisper init failed ({e}). '
+                'Falling back to Google STT.'
+            )
+
+    if requested_engine == 'whisper' and WhisperModel is None:
+        print('! faster-whisper not installed. Falling back to Google STT.')
+
+    print('✓ STT backend: Google via speech_recognition')
+    return 'google', None
+
+
+def transcribe_audio(audio, stt_engine, whisper_model):
+    """Transcribe speech using Whisper or Google backend."""
+    if stt_engine == 'whisper' and whisper_model is not None:
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                suffix='.wav',
+                delete=False
+            ) as tmp_file:
+                tmp_file.write(audio.get_wav_data())
+                tmp_path = tmp_file.name
+
+            language = os.environ.get('SEMANTIC_STT_LANGUAGE')
+            segments, _ = whisper_model.transcribe(
+                tmp_path,
+                beam_size=1,
+                vad_filter=True,
+                language=language if language else None
+            )
+            return ' '.join(
+                segment.text.strip() for segment in segments
+            ).strip()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+    return sr.Recognizer().recognize_google(audio)
 
 
 def test_voice_io():
@@ -34,6 +106,8 @@ def test_voice_io():
     except Exception as e:
         print(f"✗ Recognizer initialization failed: {e}")
         return False
+
+    stt_engine, whisper_model = init_stt_backend()
 
     # List microphones
     try:
@@ -66,8 +140,8 @@ def test_voice_io():
             audio = recognizer.listen(source, timeout=8, phrase_time_limit=8)
             print("Processing audio...")
 
-        print("Recognizing speech with Google API...")
-        text = recognizer.recognize_google(audio)
+        print(f"Recognizing speech with {stt_engine} backend...")
+        text = transcribe_audio(audio, stt_engine, whisper_model)
         print(f"✓ You said: '{text}'")
 
         # Echo back

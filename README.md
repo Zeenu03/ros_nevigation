@@ -54,7 +54,7 @@ python3 -m pip install --upgrade pip
 python3 -m pip install -r requirements.txt
 ```
 
-Optional voice extras (microphone backend via pip):
+Optional voice extras (microphone backend + Whisper STT via pip):
 
 ```bash
 python3 -m pip install -r requirements-voice.txt
@@ -64,6 +64,12 @@ Optional voice I/O support packages (recommended for `SEMANTIC_VOICE=1`):
 
 ```bash
 sudo apt install -y portaudio19-dev python3-pyaudio espeak-ng
+```
+
+For Whisper audio decoding, install FFmpeg:
+
+```bash
+sudo apt install -y ffmpeg
 ```
 
 ## 3. Build the Workspace
@@ -167,6 +173,11 @@ Useful voice-related environment variables:
 
 - `SEMANTIC_MIC_INDEX=<number>`: choose microphone index
 - `SEMANTIC_SILENCE_AUDIO_WARNINGS=1`: suppress noisy audio backend warnings (default enabled)
+- `SEMANTIC_STT_ENGINE=whisper|google`: choose speech-to-text backend (default: `whisper`)
+- `SEMANTIC_WHISPER_MODEL=tiny|base|small|medium|large-v3`: Whisper model size (default: `small`)
+- `SEMANTIC_WHISPER_DEVICE=cpu|cuda`: inference device (default: `cpu`)
+- `SEMANTIC_WHISPER_COMPUTE_TYPE=int8|float16|float32`: Whisper compute type (default: `int8`)
+- `SEMANTIC_STT_LANGUAGE=<code>`: optional language hint, e.g. `en`
 
 If voice mode fails, unset it and continue in keyboard mode:
 
@@ -209,16 +220,64 @@ python tools/voice_io_test.py
 ```
 
 This script:
+
 - Initializes text-to-speech engine
 - Lists available microphones
 - Tests speaker (speaks a prompt)
 - Records your voice (8-second timeout)
-- Converts speech to text using Google API
+- Converts speech to text using Whisper (default) or Google fallback
 - Echoes back what it heard
 
 Expected output: ✓ checks for microphone list, TTS, speech recognition, and echo confirmation.
 
-## 11. Troubleshooting
+## 11. Linux: STT Parity Testing (No ROS Required)
+
+If you want to validate only the speech-to-text logic used by both ROS nodes on Linux:
+
+### Quick Setup (Ubuntu)
+
+```bash
+cd ~/ros2_ws
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --upgrade pip
+python3 -m pip install -r requirements-voice.txt
+sudo apt install -y ffmpeg portaudio19-dev python3-pyaudio espeak-ng
+```
+
+### Configure STT Backend
+
+```bash
+export SEMANTIC_STT_ENGINE=whisper
+export SEMANTIC_WHISPER_MODEL=small
+export SEMANTIC_WHISPER_DEVICE=cpu
+export SEMANTIC_WHISPER_COMPUTE_TYPE=int8
+export SEMANTIC_STT_LANGUAGE=en
+# Optional: choose a microphone index
+# export SEMANTIC_MIC_INDEX=0
+```
+
+### Run Node-Parity STT Test
+
+```bash
+python3 tools/stt_node_parity_test.py
+```
+
+This parity script mirrors node behavior:
+
+- Uses the same mic capture settings (ambient calibration 0.5s, timeout 8s, phrase limit 8s)
+- Uses Whisper first by default
+- Falls back to Google STT if Whisper is unavailable
+- Prints recognized text and exits with a clear status code
+
+### Optional Google-Only Test
+
+```bash
+export SEMANTIC_STT_ENGINE=google
+python3 tools/stt_node_parity_test.py
+```
+
+## 12. Troubleshooting
 
 ### `MISTRAL_API_KEY not set`
 
@@ -248,7 +307,7 @@ If absent, start Nav2 bringup first.
 
 Make sure SLAM toolbox is running before using `save` or `done` in mapping node.
 
-## 12. Useful Maintenance Commands
+## 13. Useful Maintenance Commands
 
 Rebuild only your packages:
 
