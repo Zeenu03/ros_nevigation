@@ -1,14 +1,17 @@
 # ROS 2 Semantic Mapping + LLM Navigation
 
-This workspace contains two ROS 2 Python packages:
+This workspace contains three ROS 2 Python packages:
 
-- `semantic_mapping_pkg`: interactively labels rooms with robot position and saves semantic + geometric maps.
+- `semantic_mapping_pkg`: interactively labels rooms with the robot's map-frame position (from TF) and saves semantic + geometric maps.
 - `llm_nav_pkg`: takes natural-language commands, extracts a destination room using Mistral, and sends Nav2 goals.
+- `voice_io_pkg`: shared voice input/output (microphone, speech-to-text, text-to-speech) used by both nodes and the `tools/` test scripts. It has no ROS dependency.
 
 ## Workspace Layout
 
 - `src/semantic_mapping_pkg`: semantic map creation node.
 - `src/llm_nav_pkg`: LLM-driven navigation node.
+- `src/voice_io_pkg`: shared voice I/O module (`voice_io_pkg/voice_io.py`).
+- `tools/`: voice test scripts that run without ROS (Windows or Linux).
 - `maps/`: generated map files (`semantic_map.json`, `my_map.pgm`, `my_map.yaml`).
 - `params/nav2_params.yaml`: Nav2 configuration.
 
@@ -110,7 +113,7 @@ Start your robot/simulator + localization/mapping + Nav2 stack first.
 
 At minimum, the following must be available:
 
-- Odometry on `/odom`
+- TF from `map` to `base_link` (published by SLAM Toolbox or AMCL plus the robot's odometry)
 - Nav2 action server `navigate_to_pose`
 - SLAM toolbox running if you want to save geometric maps
 
@@ -126,6 +129,14 @@ source /opt/ros/humble/setup.bash
 source install/setup.bash
 export MISTRAL_API_KEY="your_mistral_api_key_here"
 ros2 run semantic_mapping_pkg semantic_mapping_node
+```
+
+Room positions are read from TF (`map` -> `base_link`), so they are in the same
+`map` frame that Nav2 goals use. If your robot's base frame has a different name,
+set it with a parameter:
+
+```bash
+ros2 run semantic_mapping_pkg semantic_mapping_node --ros-args   -p base_frame:=base_footprint -p map_frame:=map -p tf_timeout_sec:=2.0
 ```
 
 Interactive commands inside node:
@@ -159,7 +170,15 @@ Example commands at prompt:
 - `take me to the kitchen`
 - `go to bedroom`
 - `voice_test`
-- `quit`
+- `quit` (also cancels a navigation goal that is still running)
+
+Navigation progress (distance remaining, printed every 2 s) and the result
+("You have arrived at ...") appear while the prompt is waiting for your next
+command. Optional parameters:
+
+```bash
+ros2 run llm_nav_pkg llm_nav_node --ros-args   -p nav_server_timeout_sec:=5.0 -p feedback_interval_sec:=2.0
+```
 
 ## 8. Optional Voice Mode
 
@@ -261,9 +280,11 @@ export SEMANTIC_STT_LANGUAGE=en
 
 ```bash
 python3 tools/stt_node_parity_test.py
+# or transcribe a recorded file instead of the microphone:
+python3 tools/stt_node_parity_test.py --wav path/to/command.wav
 ```
 
-This parity script mirrors node behavior:
+This script uses the same `voice_io_pkg` code as the nodes:
 
 - Uses the same mic capture settings (ambient calibration 0.5s, timeout 8s, phrase limit 8s)
 - Uses Whisper first by default
@@ -293,6 +314,17 @@ Run semantic mapping first and ensure this file exists:
 
 - `~/ros2_ws/maps/semantic_map.json`
 
+### `Could not get transform map -> base_link`
+
+The mapping node reads the robot position from TF. Make sure SLAM Toolbox (or
+AMCL) and the robot/simulator are running, and check the frame names:
+
+```bash
+ros2 run tf2_ros tf2_echo map base_link
+```
+
+If your base frame is not `base_link`, pass `-p base_frame:=<name>`.
+
 ### Navigation goal does not start
 
 Check Nav2 action server availability:
@@ -313,7 +345,7 @@ Rebuild only your packages:
 
 ```bash
 cd ~/ros2_ws
-colcon build --symlink-install --packages-select semantic_mapping_pkg llm_nav_pkg
+colcon build --symlink-install --packages-select voice_io_pkg semantic_mapping_pkg llm_nav_pkg
 source install/setup.bash
 ```
 

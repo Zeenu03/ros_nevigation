@@ -1,24 +1,20 @@
+import json
+import os
+import queue
+import threading
+import time
+
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
+from rclpy.executors import SingleThreadedExecutor
+from action_msgs.msg import GoalStatus
 from nav2_msgs.action import NavigateToPose
 from geometry_msgs.msg import PoseStamped
 from mistralai import Mistral
-import json
-import os
-import tempfile
 
-try:
-    import speech_recognition as sr  # pyright: ignore[reportMissingImports]
-    import pyttsx3  # pyright: ignore[reportMissingImports]
-except ImportError:
-    sr = None
-    pyttsx3 = None
+from voice_io_pkg.voice_io import VoiceIO
 
-try:
-    from faster_whisper import WhisperModel  # pyright: ignore[reportMissingImports]
-except ImportError:
-    WhisperModel = None
 
 class LLMNavNode(Node):
 
@@ -31,6 +27,22 @@ class LLMNavNode(Node):
             NavigateToPose,
             'navigate_to_pose'
         )
+
+        # How long to wait for Nav2, and how often to print progress
+        self.nav_server_timeout_sec = self.declare_parameter(
+            'nav_server_timeout_sec', 5.0
+        ).value
+        self.feedback_interval_sec = self.declare_parameter(
+            'feedback_interval_sec', 2.0
+        ).value
+
+        # Navigation state (updated from executor-thread callbacks)
+        self._nav_lock = threading.Lock()
+        self._goal_handle = None
+        self._send_goal_future = None
+        self._last_feedback_time = 0.0
+        # Messages produced by callbacks, spoken by the main thread
+        self._announcements = queue.Queue()
 
         # Initialise Mistral client
         api_key = os.environ.get('MISTRAL_API_KEY')
@@ -59,239 +71,44 @@ class LLMNavNode(Node):
             self.semantic_map = json.load(f)
 
         # Optional voice mode (enable with: export SEMANTIC_VOICE=1)
-        self.voice_enabled = os.environ.get('SEMANTIC_VOICE', '0') == '1'
-        self.silence_audio_warnings = (
-            os.environ.get('SEMANTIC_SILENCE_AUDIO_WARNINGS', '1') == '1'
-        )
-        self.recognizer = None
-        self.microphone = None
-        self.tts_engine = None
-        self.stt_engine = 'google'
-        self.whisper_model = None
-        self.whisper_model_name = os.environ.get(
-            'SEMANTIC_WHISPER_MODEL', 'small'
-        )
-        self.whisper_device = os.environ.get(
-            'SEMANTIC_WHISPER_DEVICE', 'cpu'
-        )
-        self.whisper_compute_type = os.environ.get(
-            'SEMANTIC_WHISPER_COMPUTE_TYPE', 'int8'
-        )
-        self.setup_voice_io()
+        self.voice = VoiceIO(logger=self.get_logger())
+        if self.voice.enabled:
+            self.speak('Voice mode enabled for navigation.')
 
         self.get_logger().info('LLM Navigation Node started')
         self.get_logger().info(
             f'Known rooms: {list(self.semantic_map.keys())}'
         )
 
-        # Start command loop
-        self.run_command_loop()
-
-    def _run_quietly(self, func, *args, **kwargs):
-        """Run audio backend calls while suppressing noisy stderr warnings."""
-        if not self.silence_audio_warnings:
-            return func(*args, **kwargs)
-
-        stderr_fd = os.dup(2)
-        devnull_fd = None
-        try:
-            devnull_fd = os.open(os.devnull, os.O_WRONLY)
-            os.dup2(devnull_fd, 2)
-            return func(*args, **kwargs)
-        finally:
-            os.dup2(stderr_fd, 2)
-            os.close(stderr_fd)
-            if devnull_fd is not None:
-                os.close(devnull_fd)
-
-    def setup_voice_io(self):
-        """Initialize speech recognition and text-to-speech when enabled."""
-        if not self.voice_enabled:
-            return
-
-        if sr is None or pyttsx3 is None:
-            self.get_logger().warn(
-                'Voice mode requested, but dependencies are missing. '
-                'Falling back to keyboard mode.'
-            )
-            self.voice_enabled = False
-            return
-
-        try:
-            self.recognizer = sr.Recognizer()
-
-            mic_names = self._run_quietly(
-                sr.Microphone.list_microphone_names
-            )
-            if not mic_names:
-                self.get_logger().warn(
-                    'No microphones detected by system audio. '
-                    'Falling back to keyboard mode.'
-                )
-                self.voice_enabled = False
-                return
-
-            self.get_logger().info(
-                f'Detected microphones: {mic_names}'
-            )
-
-            mic_index_env = os.environ.get('SEMANTIC_MIC_INDEX')
-            mic_index = None
-            if mic_index_env is not None:
-                try:
-                    mic_index = int(mic_index_env)
-                except ValueError:
-                    self.get_logger().warn(
-                        'SEMANTIC_MIC_INDEX must be an integer. '
-                        'Using default microphone.'
-                    )
-
-            self.microphone = self._run_quietly(
-                sr.Microphone,
-                device_index=mic_index
-            )
-            self.tts_engine = pyttsx3.init()
-            self.tts_engine.setProperty('rate', 170)
-            self.init_stt_backend()
-            self.get_logger().info('Voice mode enabled')
-            self.get_logger().info(
-                f'Using STT backend: {self.stt_engine}'
-            )
-            self.speak('Voice mode enabled for navigation.')
-        except Exception as e:
-            self.get_logger().warn(
-                f'Failed to initialize voice mode: {e}. '
-                'Falling back to keyboard mode.'
-            )
-            self.voice_enabled = False
-
-    def init_stt_backend(self):
-        """Initialize speech-to-text backend (Whisper preferred)."""
-        requested_engine = os.environ.get(
-            'SEMANTIC_STT_ENGINE', 'whisper'
-        ).strip().lower()
-
-        if requested_engine == 'whisper':
-            if WhisperModel is None:
-                self.get_logger().warn(
-                    'Whisper requested but faster-whisper is not installed. '
-                    'Falling back to Google STT.'
-                )
-                self.stt_engine = 'google'
-                return
-
-            try:
-                self.whisper_model = WhisperModel(
-                    self.whisper_model_name,
-                    device=self.whisper_device,
-                    compute_type=self.whisper_compute_type
-                )
-                self.stt_engine = 'whisper'
-            except Exception as e:
-                self.get_logger().warn(
-                    f'Failed to load Whisper model: {e}. '
-                    'Falling back to Google STT.'
-                )
-                self.stt_engine = 'google'
-                self.whisper_model = None
-            return
-
-        if requested_engine == 'google':
-            self.stt_engine = 'google'
-            return
-
-        self.get_logger().warn(
-            f'Unknown SEMANTIC_STT_ENGINE="{requested_engine}". '
-            'Using Google STT.'
-        )
-        self.stt_engine = 'google'
-
-    def transcribe_audio(self, audio):
-        """Convert microphone audio to text using selected STT backend."""
-        if self.stt_engine == 'whisper' and self.whisper_model is not None:
-            tmp_path = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    suffix='.wav',
-                    delete=False
-                ) as tmp_file:
-                    tmp_file.write(audio.get_wav_data())
-                    tmp_path = tmp_file.name
-
-                language = os.environ.get('SEMANTIC_STT_LANGUAGE')
-                segments, _ = self.whisper_model.transcribe(
-                    tmp_path,
-                    beam_size=1,
-                    vad_filter=True,
-                    language=language if language else None
-                )
-                transcript = ' '.join(
-                    segment.text.strip() for segment in segments
-                ).strip()
-                return transcript
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-
-        return self.recognizer.recognize_google(audio)
-
     def speak(self, text):
         """Speak assistant output when voice mode is enabled."""
-        if not self.voice_enabled or self.tts_engine is None:
-            return
-
-        try:
-            self.tts_engine.say(text)
-            self.tts_engine.runAndWait()
-        except Exception as e:
-            self.get_logger().warn(f'TTS error: {e}')
+        self.voice.speak(text)
 
     def get_user_input(self, prompt):
         """Get user input from microphone when enabled, else keyboard."""
-        if not self.voice_enabled:
-            return input(prompt).strip()
-
-        print(prompt, end='', flush=True)
-        self.speak(prompt)
-
-        try:
-            with self.microphone as source:
-                self._run_quietly(
-                    self.recognizer.adjust_for_ambient_noise,
-                    source, duration=0.5
-                )
-                audio = self._run_quietly(
-                    self.recognizer.listen,
-                    source,
-                    timeout=8,
-                    phrase_time_limit=8
-                )
-
-            recognized_text = self.transcribe_audio(audio)
-            print(recognized_text)
-            return recognized_text.strip()
-        except Exception:
-            self.speak('I did not catch that. Please type your command.')
-            return input(prompt).strip()
+        return self.voice.get_user_input(
+            prompt, 'I did not catch that. Please type your command.'
+        )
 
     def run_voice_self_test(self):
         """Run a standalone voice input/output test."""
-        print('\n--- Voice Self Test ---')
-        if not self.voice_enabled:
-            print('Voice mode is disabled. Set SEMANTIC_VOICE=1.')
-            return
-
-        self.speak(
+        self.voice.run_self_test(
             'Navigation voice test started. Please say a short sentence.'
         )
-        heard = self.get_user_input('Say something for test: ')
-        if heard:
-            print(f'Heard: {heard}')
-            self.speak(f'I heard: {heard}')
-        else:
-            print('No voice input captured.')
-            self.speak('No voice input captured.')
-        print('--- Voice Self Test Complete ---\n')
+
+    def _announce(self, text):
+        """Print now (any thread); speak later from the main thread."""
+        print(text, flush=True)
+        self._announcements.put(text)
+
+    def speak_pending_announcements(self):
+        """Speak messages queued by navigation callbacks."""
+        while True:
+            try:
+                text = self._announcements.get_nowait()
+            except queue.Empty:
+                return
+            self.speak(text)
 
     def extract_room_from_llm(self, user_input):
         """Use Mistral to extract target room from user command."""
@@ -323,7 +140,7 @@ class LLMNavNode(Node):
         return room
 
     def send_navigation_goal(self, room_name):
-        """Send NavigateToPose goal to Nav2."""
+        """Send NavigateToPose goal to Nav2 (returns without blocking)."""
 
         if room_name not in self.semantic_map:
             self.get_logger().warn(
@@ -331,7 +148,7 @@ class LLMNavNode(Node):
             )
             print(f'Unknown room: "{room_name}"')
             print(f'Available: {list(self.semantic_map.keys())}')
-            return
+            return False
 
         coords = self.semantic_map[room_name]
         self.get_logger().info(
@@ -341,7 +158,15 @@ class LLMNavNode(Node):
 
         # Wait for Nav2 action server
         self.get_logger().info('Waiting for Nav2...')
-        self._action_client.wait_for_server()
+        if not self._action_client.wait_for_server(
+            timeout_sec=self.nav_server_timeout_sec
+        ):
+            print(
+                'Nav2 action server "navigate_to_pose" is not available. '
+                'Is Nav2 running?'
+            )
+            self.speak('Navigation system is not available.')
+            return False
 
         # Build goal message
         goal_msg = NavigateToPose.Goal()
@@ -355,42 +180,98 @@ class LLMNavNode(Node):
         goal_msg.pose.pose.position.z = 0.0
         goal_msg.pose.pose.orientation.w = 1.0
 
-        # Send goal
-        print(f'Sending navigation goal to Nav2...')
+        # Send goal. Feedback and result callbacks run on the executor
+        # thread started in main(), so the command prompt stays usable.
+        print('Sending navigation goal to Nav2...')
         send_goal_future = self._action_client.send_goal_async(
             goal_msg,
             feedback_callback=self.feedback_callback
         )
+        with self._nav_lock:
+            self._send_goal_future = send_goal_future
         send_goal_future.add_done_callback(
-            self.goal_response_callback
+            lambda future: self.goal_response_callback(future, room_name)
         )
-
-        # Spin to process callbacks
-        rclpy.spin_once(self, timeout_sec=2.0)
+        return True
 
     def feedback_callback(self, feedback_msg):
-        """Called periodically with navigation progress."""
+        """Called periodically with navigation progress (throttled)."""
+        now = time.monotonic()
+        if now - self._last_feedback_time < self.feedback_interval_sec:
+            return
+        self._last_feedback_time = now
         distance = feedback_msg.feedback.distance_remaining
-        print(f'Distance remaining: {distance:.2f} m')
+        print(f'Distance remaining: {distance:.2f} m', flush=True)
 
-    def goal_response_callback(self, future):
+    def goal_response_callback(self, future, room_name):
         """Called when Nav2 accepts or rejects the goal."""
         goal_handle = future.result()
+        # Update both fields together so cancel_active_goal() never sees
+        # the goal as neither pending nor active.
+        with self._nav_lock:
+            if self._send_goal_future is future:
+                self._send_goal_future = None
+            if goal_handle.accepted:
+                self._goal_handle = goal_handle
         if not goal_handle.accepted:
-            print('Goal rejected by Nav2.')
+            self._announce(f'Goal to {room_name} was rejected by Nav2.')
             return
 
-        print('Goal accepted. Robot is navigating...')
+        print('Goal accepted. Robot is navigating...', flush=True)
         result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(self.result_callback)
+        result_future.add_done_callback(
+            lambda f: self.result_callback(f, goal_handle, room_name)
+        )
 
-    def result_callback(self, future):
+    def result_callback(self, future, goal_handle, room_name):
         """Called when navigation is complete."""
         status = future.result().status
-        if status == 4:
-            print('Navigation succeeded!')
+        with self._nav_lock:
+            if self._goal_handle is goal_handle:
+                self._goal_handle = None
+
+        if status == GoalStatus.STATUS_SUCCEEDED:
+            self._announce(
+                f'Navigation succeeded! You have arrived at {room_name}.'
+            )
+        elif status == GoalStatus.STATUS_CANCELED:
+            self._announce(f'Navigation to {room_name} was cancelled.')
         else:
-            print(f'Navigation failed with status: {status}')
+            self._announce(
+                f'Navigation to {room_name} failed with status: {status}'
+            )
+
+    def cancel_active_goal(self, wait_sec=3.0):
+        """Cancel the current navigation goal, if any."""
+        deadline = time.monotonic() + wait_sec
+        with self._nav_lock:
+            goal_handle = self._goal_handle
+            pending = self._send_goal_future
+
+        # A goal was sent but Nav2 has not answered yet: wait for the
+        # answer so an accepted goal does not keep running after we exit.
+        if goal_handle is None and pending is not None:
+            while not pending.done() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not pending.done():
+                self.get_logger().warn(
+                    'Nav2 did not answer the last goal request; '
+                    'it may still start. Check the robot.'
+                )
+            else:
+                response = pending.result()
+                if response is not None and response.accepted:
+                    goal_handle = response
+        if goal_handle is None:
+            return
+
+        print('Cancelling active navigation goal...')
+        cancel_future = goal_handle.cancel_goal_async()
+        deadline = time.monotonic() + wait_sec
+        while not cancel_future.done() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if not cancel_future.done():
+            self.get_logger().warn('Cancel request was not confirmed.')
 
     def run_command_loop(self):
         """Main loop — accepts user text commands."""
@@ -407,12 +288,13 @@ class LLMNavNode(Node):
         print('  "go to the bathroom"')
         print('  "voice_test" to test microphone and speaker')
         print('Type "quit" to exit')
-        if self.voice_enabled:
+        if self.voice.enabled:
             print('Voice mode enabled: speak commands when prompted')
         print('='*55 + '\n')
 
         while rclpy.ok():
             try:
+                self.speak_pending_announcements()
                 user_input = self.get_user_input('Command: ').strip()
 
                 if user_input.lower() == 'quit':
@@ -444,19 +326,43 @@ class LLMNavNode(Node):
                 self.speak(f'Navigating to {room}.')
                 self.send_navigation_goal(room)
 
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, EOFError):
                 break
             except Exception as e:
                 self.get_logger().error(f'Error: {e}')
                 print(f'Error: {e}')
 
+        # Do not leave the wheelchair driving after the commander exits.
+        self.cancel_active_goal()
+
 
 def main(args=None):
     rclpy.init(args=args)
-    node = LLMNavNode()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    node = None
+    executor = None
+    spin_thread = None
+    try:
+        node = LLMNavNode()
+
+        # Process ROS callbacks (Nav2 feedback/results) in the background
+        # while the command loop blocks on keyboard / microphone input.
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        spin_thread = threading.Thread(target=executor.spin, daemon=True)
+        spin_thread.start()
+
+        node.run_command_loop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if executor is not None:
+            executor.shutdown()
+        if spin_thread is not None:
+            spin_thread.join(timeout=2.0)
+        if node is not None:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
